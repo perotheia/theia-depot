@@ -31,6 +31,11 @@ def test_the_form_of_an_asset_is_the_same_file_in_both():
     assert here.read_bytes() == there.read_bytes(), f"copy {here} to {there}"
 
 
+def test_an_image_is_looked_into_by_the_same_tool_in_both():
+    here, there = (r / "tools" / "image-contents.py" for r in (REPO, STATION))
+    assert here.read_bytes() == there.read_bytes(), f"copy {there} to {here}"
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     from gs_api import settings as conf

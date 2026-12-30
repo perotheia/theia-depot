@@ -32,4 +32,11 @@ GROUND_STATION_DIR=<a checkout of the ground station> python -m pytest      # an
 Together they need what the ground station's own tests need (its `api` package, `openssl`, `ssh-keygen`; the update tool is
 fetched from its pinned image). What cannot run says NOT RUN and why.
 
+## Release
+
+A tag `vX.Y.Z` on main: the workflow runs the tests, looks into the image (`tools/image-contents.py`), publishes it as
+`ghcr.io/perotheia/gs-depot:X.Y.Z` with GitHub's attestation, and makes a GitHub Release whose `image.txt` has its digest.
+The ground station takes that line into its `docker-compose.images.yml`. A private repository is refused: GitHub attests
+nothing for one, and a station could not check the image.
+
 License: Apache-2.0.

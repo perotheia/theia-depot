@@ -1,0 +1,8 @@
+# what tools/image-contents.py finds in this image that is no package's
+depot/pyproject.toml
+depot/gs_depot/
+depot/build/
+depot/gs_depot.egg-info/
+# examples in Amazon's own descriptions of its services
+known usr/local/lib/python3.12/site-packages/botocore/data/iam/2010-05-08/examples-1.json
+known usr/local/lib/python3.12/site-packages/botocore/data/sts/2011-06-15/examples-1.json

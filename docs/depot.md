@@ -23,7 +23,8 @@ It is in one of four **states**:
 | `withdrawn` | nobody. With `remove`, the cars that a person added it to take it out again |
 
 What is stored does not change. Another build is another version. A version that is not above the highest one stored of that
-name and machine is refused, unless it is meant (`--older`).
+name and machine is refused, unless it is meant (`--older`). A version that was deleted is not remembered here; that a car
+does not go back, the car sees to itself: it remembers the highest version it had.
 
 ## To publish
 
@@ -81,7 +82,7 @@ and checksum. The sizes and checksums in the depot are its own count.
 Behind the station's gateway, at the update server's address, with the car's own token of the update server
 (`Authorization: Bearer ...`). Nothing else in a request says who asks.
 
-**`GET /depot/v1/catalog?kind=plugin`** — what this car is offered:
+**`GET /depot/v1/catalog?kind=map`** — what this car is offered:
 
 ```json
 {"schema": 1, "kind": "map", "assets": [
@@ -121,6 +122,15 @@ What a car must keep to:
   `"remove": true` says so (it is in the catalogue, and its files are not to be had), and it speaks of its own version. A car
   leaves alone what it was not given by a person, or what is `"removable": false`.
 - A kind, a field of `about` or a state that a car does not know is passed over.
+
+## What it could do in wrong hands
+
+`gs-depot` is what cars reach, so it holds little: no key of a fleet, no token of the update server, and a key to the store
+that reads the depot's files and nothing else. Whoever broke into it could hide things, offer an older signed version, and
+learn which car asks for what. They could not make a car take what the fleet did not sign, nor change what is stored. They would
+also stand on the station's inner networks, where some services trust whoever can reach them (parts of the update server) and
+the signer listens (it signs nothing without a listed person's or tool's own signature). So it is a service to keep up to date,
+and its network is no wall.
 
 ## What the station learns
 

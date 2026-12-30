@@ -1,0 +1,42 @@
+# Every push to main and every pull request: all tests, and the image built and looked into. Nothing is published here, and
+# nothing here may write anything. release.yml runs the same before it publishes.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12" # as in the images
+      # test_station.py runs this repository together with the ground station's own programs
+      - name: the ground station beside this checkout
+        run: git clone --quiet --depth 1 https://github.com/perotheia/ground-station.git "$RUNNER_TEMP/ground-station"
+      - run: sudo apt-get update -q && sudo apt-get install -yq rpm rpm2cpio cpio # a plugin's package is made and read in a test
+      - run: pip install . "$RUNNER_TEMP/ground-station/api" "$RUNNER_TEMP/ground-station/vault" pytest pytest-xdist httpx pyyaml
+      - run: python -m pytest -q -n auto -rs
+        env:
+          GROUND_STATION_DIR: ${{ runner.temp }}/ground-station
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --pull -t gs-depot:ci .
+      - name: what is in it beyond its base
+        run: python3 tools/image-contents.py gs-depot:ci image-contents.txt
