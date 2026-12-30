@@ -1,0 +1,21 @@
+[project]
+name = "gs-depot"
+version = "0.1.0"
+description = "The ground station's depot: what a car is offered besides its software, and the links to load it"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "botocore>=1.34",     # its signer alone (store.py): the whole client takes 25 MB more of a small station
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["gs_depot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
