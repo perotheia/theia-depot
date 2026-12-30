@@ -375,6 +375,8 @@ def show(a) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.version_info < (3, 11):       # said before anything is signed, not after it
+        die(f"Python 3.11 or later, and this is {sys.version.split()[0]}")
     ap = argparse.ArgumentParser(prog="asset.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--api", help="the ground station (default $GS_API or https://localhost:8088)")
     sub = ap.add_subparsers(required=True)
