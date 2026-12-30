@@ -32,8 +32,9 @@ does not go back, the car sees to itself: it remembers the highest version it ha
 
 - to have a file signed: a person with the role `release`, or a development fleet's build tool, as that repository's
   `tools/release-sign.py` says (`THEIA_PERSON`, `THEIA_FLEET`, `MENDER_ARTIFACT`);
-- to store it and set its state: an operator's certificate of the fleet (`tools/operator-cert.sh` there) and `GS_API`, the
-  page's address; or, at the station's own host, the host's key.
+- to store it and set its state: `GS_API`, the page's address, and an operator's certificate of the fleet
+  (`tools/operator-cert.sh` there), or no more than the SSH key of who holds the role `release` (below); or, at the station's
+  own host, the host's key.
 
 ```sh
 export GS_API=https://<the page>:8088 THEIA_FLEET=<fleet> THEIA_PERSON=<your name>
@@ -55,6 +56,31 @@ tools/asset.py delete plugin lamp 1.2.0 x86_64                     # only what i
 What a car shows of a plugin before it loads it (title, description, picture) is read from the package's `plugin.yaml`; that
 needs `rpm2cpio`, `cpio` and PyYAML, or else `--about FILE.json`.
 
+### A build tool, and who holds the role `release`
+
+Without an operator's certificate `publish` and `state` sign each deed with the SSH key that also proves a release
+(`THEIA_PERSON`, `THEIA_SSH_KEY`, and `THEIA_GS_CA`, the fleet's `ca.crt`). So a build machine publishes what it built with the
+one key that it has, and nobody has to say yes to each file:
+
+```sh
+export GS_API=https://<the page>:8088 THEIA_GS_CA=<the fleet's ca.crt> THEIA_FLEET=<fleet>
+export THEIA_PERSON=<the tool's name> THEIA_SSH_KEY=<its key> MENDER_ARTIFACT=<path>
+tools/asset.py publish ivx-plugin-lamp-1.2.0.x86_64.mender --source <repository>@<commit> --trial bench-01
+```
+
+| | a build tool | a person with the role `release` | an operator |
+|---|---|---|---|
+| in which fleets | development | any | any |
+| which names | those listed with it (`vaultctl tool-add ... --names`) | any | any |
+| store; `trial` for units by name | yes | yes | yes |
+| `released`, `withdrawn`; an older version | no | yes | yes |
+| withdraw with `--remove`, delete, list | no | no | yes |
+
+The station sees to this, not the command. A tool does not change what a person released or withdrew. Whatever comes this way
+says from which commit it was built, a map too; the station writes that down and does not look it up, so that only what is on
+the main branch is published is the build job's own rule. A job that is run again on the same file finds it stored and changes
+nothing.
+
 A map's small file is `maps.json` in an update file of the type `ivx-maps`:
 
     {"schema": 2, "maps": [{"region", "name", "version", "size", "unpacked", "sha256", "file", "attribution"}], "searches": []}
@@ -69,9 +95,20 @@ What the command calls; an operator's certificate at the page, or the host's key
 | | |
 |---|---|
 | `GET /api/assets[?kind=]` | the fleet's assets, with states, units and history |
-| `POST /api/assets` | a form: `about` (JSON: kind, name, version, machine, about, source, and `older` when meant), `signed`, `blob`. 201: stored; 200: these bytes were stored already; 409: this version with other bytes, or one that is not above the highest; 422: not what it says it is, or not signed by this fleet; 413: more than 4 GiB; 507: no room |
+| `POST /api/assets` | a form: `about` (JSON: kind, name, version, machine, about, source, and `older` when meant), `signed`, `blob`. 201: stored; 200: this update was stored already (its manifest is the same); 409: this version with other content, or one that is not above the highest; 422: not what it says it is, or not signed by this fleet; 413: more than 4 GiB; 507: no room |
 | `POST /api/assets/KIND/NAME/VERSION/MACHINE/state` | `{"state": "trial" or "released" or "withdrawn", "units": [..], "remove": false}` |
 | `DELETE /api/assets/KIND/NAME/VERSION/MACHINE` | |
+
+By a signed deed, at the page and without a certificate: `POST /asset-deed/store` (the same form) and `POST /asset-deed/state`
+(no body). The deed is the header `X-GS-Deed`: base64 of `{"text", "signature"}`, at most 8 KiB, where the text is
+
+    {"purpose": "asset-deed", "fleet", "time", "nonce", "name", "deed": "store" or "state", "place": "KIND/NAME/VERSION/MACHINE",
+     "artifact": the signed file's name, "state", "units": [..],
+     and to store: "about_sha256" (of the form's field, as sent), "signed": {"size", "sha256"}, "blob": the same or null, "older"}
+
+and the signature is `ssh-keygen -Y sign -n theia-vault-asset-deed` over it. It is good for five minutes and once. The page has
+the signer check it before it reads any of the upload; the API then holds every file against it. 403: the signer's no, with
+its reason; 409 also: a person decided the asset's state; 429: asked too often, wait a minute.
 
 The station checks before it stores: the signature, by the fleet's release key or its spare, in a development fleet too;
 every part of the file against what was signed; that name, version and machine are the signed file's own; the blob's size

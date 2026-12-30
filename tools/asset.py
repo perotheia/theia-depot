@@ -22,10 +22,15 @@ It needs a checkout of the ground station's repository beside this one (or GROUN
 tools/gs.py has the station's two doors (the page with an operator's certificate, or the host's door with the host's key),
 its tools/release-sign.py the signing, and what each of them asks for in the environment (GS_API, THEIA_PERSON, THEIA_FLEET,
 ...) is said there. At the host's door THEIA_FLEET names the fleet; without it, the station's first.
+
+WITHOUT AN OPERATOR'S CERTIFICATE, at the page, `publish` and `state` are proved by a deed signed with the SSH key of who holds
+the role release (THEIA_PERSON, THEIA_SSH_KEY; the page's CA in THEIA_GS_CA): a person, or a development fleet's build tool, which
+may store and set `trial`, no more. `list`, `delete`, `--remove` and what a tool may not ask for an operator.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.client
 import importlib.util
@@ -37,6 +42,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -127,7 +133,6 @@ def words_of(u: Update, name: str) -> dict:
         picture = out_of("avatar.webp") if "avatar" in its else []
     except (FileNotFoundError, subprocess.CalledProcessError) as e:
         die(f"the package cannot be opened here ({e}): give its words with --about")
-    import base64
     system = its.get("system") or {}
     about = {"category": its.get("category", "skills"), "description": its.get("description", ""),
              "preinstalled": its.get("preinstalled", False), "removable": its.get("removable", True),
@@ -153,28 +158,37 @@ READ = {"ivx-plugin": of_plugin, "ivx-maps": of_map}
 
 
 class Station:
+    """By an operator's certificate at the page, or by the host's key at the host."""
+
     def __init__(self, api: str | None):
         self.gs = station_tool("gs.py")._client(argparse.Namespace(api=api))
-        self.fleet = fleet()
+        self.fleet, self.base, self.tls = fleet(), self.gs.base, self.gs.tls
+
+    def store(self, asset: dict, files: dict[str, Path], to: str, units: list[str]) -> dict:
+        got = self.send("/api/assets", json.dumps(asset), files, {
+            **({"X-GS-Fleet": self.fleet} if self.fleet else {}), **({"X-GS-Key": self.gs.key} if self.gs.key else {})})
+        return self.set(form.place(asset), to, units) if to != "stored" else got
+
+    def set(self, where: str, to: str, units: list[str], remove: bool = False) -> dict:
+        return self.ask("POST", f"/{where}/state", {"state": to, "units": units, "remove": remove})
 
     def ask(self, method: str, path: str, body: dict | None = None) -> dict:
         return self.gs._req(method, "/assets" + path, body, fleet=self.fleet)
 
-    def upload(self, about: dict, files: dict[str, Path]) -> dict:
+    def send(self, path: str, about: str, files: dict[str, Path], headers: dict[str, str]) -> dict:
         """The form, sent as it is read: a map of 700 MB is never whole in memory."""
         edge = "asset-" + secrets.token_hex(16)
-        parts = [(f'--{edge}\r\nContent-Disposition: form-data; name="about"\r\n\r\n'.encode(), io.BytesIO(json.dumps(about).encode()))]
+        parts = [(f'--{edge}\r\nContent-Disposition: form-data; name="about"\r\n\r\n'.encode(), io.BytesIO(about.encode()))] if files else []
         parts += [(f'--{edge}\r\nContent-Disposition: form-data; name="{field}"; filename="{field}"\r\n'
                    "Content-Type: application/octet-stream\r\n\r\n".encode(), open(path, "rb")) for field, path in files.items()]
-        end = f"--{edge}--\r\n".encode()
+        end = f"--{edge}--\r\n".encode() if files else b""
         size = sum(len(head) + f.seek(0, 2) + 2 for head, f in parts) + len(end)
-        to = urlsplit(self.gs.base)
-        c = (http.client.HTTPSConnection(to.netloc, context=self.gs.tls, timeout=900) if self.gs.tls
+        to = urlsplit(self.base)
+        c = (http.client.HTTPSConnection(to.netloc, context=self.tls, timeout=900) if self.tls
              else http.client.HTTPConnection(to.netloc, timeout=900))
         try:
-            c.putrequest("POST", to.path + "/api/assets")
-            for k, v in {"Content-Type": f"multipart/form-data; boundary={edge}", "Content-Length": str(size),
-                         **({"X-GS-Fleet": self.fleet} if self.fleet else {}), **({"X-GS-Key": self.gs.key} if self.gs.key else {})}.items():
+            c.putrequest("POST", to.path + path)
+            for k, v in {"Content-Type": f"multipart/form-data; boundary={edge}", "Content-Length": str(size), **headers}.items():
                 c.putheader(k, v)
             try:
                 c.endheaders()
@@ -190,7 +204,7 @@ class Station:
             r = c.getresponse()
             status, body = r.status, r.read()
         except (OSError, http.client.HTTPException) as e:
-            die(f"the upload to {self.gs.base} broke off ({type(e).__name__}: {e})")
+            die(f"the call to {self.base} broke off ({type(e).__name__}: {e})")
         finally:
             c.close()
             for _, f in parts:
@@ -200,8 +214,68 @@ class Station:
         except ValueError:
             said = {"detail": body.decode(errors="replace")[:200]}
         if status not in (200, 201):
-            die(f"refused ({status}): {said.get('detail')}")
+            raise Refused(status, str(said.get("detail")))
         return said
+
+
+class Refused(SystemExit):
+    def __init__(self, status: int, why: str):
+        super().__init__(f"asset: refused ({status}): {why}")
+        self.status = status
+
+
+class ByDeed(Station):
+    """By a deed signed with the listed key of who holds the role release (the page's /asset-deed/*). It names what is brought by
+    its checksum, so it is good for that alone; the station takes it once, within five minutes."""
+
+    def __init__(self, base: str):
+        self.sign = station_tool("release-sign.py")
+        self.fleet, self.base, self.tls = self.sign.fleet_name(), base.rstrip("/"), self.sign.page_tls()
+        self.name = os.environ.get("THEIA_PERSON", "") or die("who signs? THEIA_PERSON=<the name as the fleet owner listed it>")
+        print(f"asset: no operator's certificate here: proved by the release key of {self.name}", file=sys.stderr)
+
+    def ask(self, method: str, path: str, body: dict | None = None) -> dict:
+        die("this asks for an operator's certificate of the fleet (the ground station's tools/operator-cert.sh)")
+
+    def deed(self, deed: str, asset: dict, to: str, units: list[str], about: str = "", files: dict[str, Path] = {}, **more) -> dict:
+        while True:
+            text = json.dumps({"purpose": "asset-deed", "fleet": self.fleet, "time": int(time.time()), "nonce": secrets.token_urlsafe(24),
+                               "name": self.name, "deed": deed, "place": form.place(asset),
+                               "artifact": form.KINDS[asset["kind"]].artifact(asset["name"], asset["version"]), "state": to, "units": units, **more})
+            proof = base64.b64encode(json.dumps({"text": text, "signature": self.sign.ssh_sign(text, "asset-deed")}).encode()).decode()
+            if len(proof) > 7900:
+                die("the deed is too long for one request: name fewer units")
+            try:
+                return self.send(f"/asset-deed/{deed}", about, files, {"X-GS-Deed": proof})
+            except Refused as e:
+                if e.status != 429:
+                    raise
+                print("asset: asked too often; going on in half a minute", file=sys.stderr)
+                time.sleep(30)
+
+    def store(self, asset: dict, files: dict[str, Path], to: str, units: list[str]) -> dict:
+        about = json.dumps(asset)
+        return self.deed("store", asset, to, units, about, files, older=asset.get("older", False),
+                         about_sha256=hashlib.sha256(about.encode()).hexdigest(),
+                         signed=count(files["signed"]), blob=count(files["blob"]) if "blob" in files else None)
+
+    def set(self, where: str, to: str, units: list[str], remove: bool = False) -> dict:
+        if remove:
+            self.ask("", "")
+        return self.deed("state", dict(zip(form.PLACE, where.split("/"))), to, units)
+
+
+def count(file: Path) -> dict:
+    with file.open("rb") as f:
+        return {"size": file.stat().st_size, "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
+
+
+def station(api: str | None) -> Station:
+    """For `publish` and `state`, which a signed deed can do too when there is no operator's certificate here."""
+    base = api or os.environ.get("GS_API", "https://localhost:8088")
+    d = Path(os.environ.get("THEIA_FLEET_DIR") or Path.home() / ".config" / "theia-fleet")
+    certificate = Path(os.environ.get("THEIA_GS_CERT") or d / "operator.crt")
+    return ByDeed(base) if base.lower().startswith("https://") and not certificate.is_file() else Station(api)
 
 
 def split(units: str) -> list[str]:
@@ -225,29 +299,37 @@ def publish(a) -> None:
         die(str(e))
     if a.older:
         asset["older"] = True
-    station = Station(a.api)
-    there = station.ask("GET", f"?kind={asset['kind']}")
-    had = next((x for x in there["assets"] if form.place(x) == form.place(asset)), None)
-    if had and had["signed"]["manifest_sha256"] == u.manifest:
-        print(f"asset: {form.place(asset)} is stored in the fleet {there['fleet']} already")
-    elif had:
-        die(f"{form.place(asset)} is stored in the fleet {there['fleet']} already, and is another: give it a new version")
-    else:
-        with tempfile.TemporaryDirectory(prefix="asset-", dir=str(a.file.resolve().parent)) as d:
-            signed = a.file
-            if not u.signed:
-                signed = Path(d) / a.file.name
-                station_tool("release-sign.py").main([str(a.file), "--out", str(signed), "--api", station.gs.base])
-            got = station.upload(asset, {"signed": signed, **({"blob": a.blob} if a.blob else {})})
-        print(f"asset: {form.place(got)} is stored in the fleet {got['fleet']}" + (", offered to nobody yet" if not (a.trial or a.release) else ""))
-    if a.trial or a.release:
-        state(station, form.place(asset), "released" if a.release else "trial", split(a.trial or ""), False)
+    door, to, units = station(a.api), "released" if a.release else "trial" if a.trial else "stored", split(a.trial or "")
+    if not isinstance(door, ByDeed):            # who can look first need not sign and send what is there already
+        had = next((x for x in door.ask("GET", f"?kind={asset['kind']}")["assets"] if form.place(x) == form.place(asset)), None)
+        if had and had["signed"]["manifest_sha256"] != u.manifest:
+            die(f"{form.place(asset)} is stored in the fleet {had['fleet']} already, and is another: give it a new version")
+        if had:
+            print(f"asset: {form.place(asset)} is stored in the fleet {had['fleet']} already")
+            return say(door.set(form.place(asset), to, units)) if to != "stored" else None
+    with tempfile.TemporaryDirectory(prefix="asset-", dir=str(a.file.resolve().parent)) as d:
+        signed = a.file
+        if not u.signed:
+            signed = Path(d) / a.file.name
+            have_signed(a.file, signed, door.base)
+        say(door.store(asset, {"signed": signed, **({"blob": a.blob} if a.blob else {})}, to, units))
 
 
-def state(station: Station, where: str, to: str, units: list[str], remove: bool) -> None:
-    got = station.ask("POST", f"/{where}/state", {"state": to, "units": units, "remove": remove})
-    print(f"asset: {where} is {got['state']} in the fleet {got['fleet']}" + (f" for {', '.join(got['units'])}" if got["units"] else "")
-          + (", and taken out of the cars" if got["remove"] else ""))
+def have_signed(file: Path, out: Path, base: str) -> None:
+    while True:
+        try:
+            station_tool("release-sign.py").main([str(file), "--out", str(out), "--api", base])
+            return
+        except SystemExit as e:
+            if "refused (429)" not in str(e):
+                raise
+            print("asset: asked too often; going on in half a minute", file=sys.stderr)
+            time.sleep(30)
+
+
+def say(got: dict) -> None:
+    print(f"asset: {form.place(got)} is {got['state']} in the fleet {got['fleet']}" + (f" for {', '.join(got['units'])}" if got["units"] else "")
+          + (", offered to nobody yet" if got["state"] == "stored" else "") + (", and taken out of the cars" if got["remove"] else ""))
 
 
 def maps(a) -> None:
@@ -318,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("state", choices=["trial", "released", "withdrawn"])
     p.add_argument("--units", default="")
     p.add_argument("--remove", action="store_true")
-    p.set_defaults(do=lambda a: state(Station(a.api), "/".join(a.place), a.state, split(a.units), a.remove))
+    p.set_defaults(do=lambda a: say(station(a.api).set("/".join(a.place), a.state, split(a.units), a.remove)))
     p = sub.add_parser("delete")
     p.add_argument("place", nargs=4, metavar="KIND NAME VERSION MACHINE")
     p.set_defaults(do=lambda a: (Station(a.api).ask("DELETE", "/" + "/".join(a.place)), print(f"asset: {'/'.join(a.place)} is deleted")))

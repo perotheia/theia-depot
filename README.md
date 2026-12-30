@@ -13,7 +13,7 @@ thing itself, by the fleet's release key; what is offered, says the station. The
 | | |
 |---|---|
 | `gs_depot/` | the service `gs-depot`, the car's door. It only reads: `who.py` which car asks, `store.py` the station's store and its signed links, `app.py` the two addresses, `form.py` the form of an asset |
-| `tools/asset.py` | the command for publishing: has a file signed, stores it, sets its state |
+| `tools/asset.py` | the command for publishing: has a file signed, stores it, sets its state; for a person or a build tool |
 | `Dockerfile` | the service's image: a user of its own, no access log |
 | `tests/` | alone: stand-ins for the store, the update server and the signer; `test_station.py`: with the ground station's own programs |
 

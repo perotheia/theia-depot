@@ -4,6 +4,7 @@ with its own tests' helpers and what they need; without it, NOT RUN."""
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import sys
@@ -115,6 +116,103 @@ def test_publish_has_it_signed_stores_it_and_sets_the_state(world, tool, capsys)
     assert "plugin/lamp/1.0.0/x86_64" in out and "released" in out and "# fleet main: 2 asset(s)" in out
     assert tool(["state", *LAMP.split("/"), "withdrawn", "--remove"]) == 0 and tool(["delete", *LAMP.split("/")]) == 0
     assert store.fleets() and not any("1.0.0" in k for k in world.store.objects)
+
+
+@pytest.fixture
+def page(world, tool, monkeypatch):
+    """The page of the development fleet dev, with TLS, and its door as the ground station's web/fleet-server.conf.in has it: a
+    release signature goes to the signer, a deed at the depot to the signer first and then to the API. The command is on a build
+    machine: the build tool's SSH key and the fleet's CA, no operator's certificate."""
+    import socket
+    import threading
+    import time
+    import uvicorn
+    from fastapi.testclient import TestClient
+    from gs_vault import register, signer
+    from gs_vault.app import app as vault_app
+    from vaulthelp import web_cert
+    signer.fleet_new("dev", "development")
+    register.enter("dev", "car-d", "enrolled", key_sha256="0" * 64, serial="1", not_after="2027-01-01T00:00:00+00:00")
+    signer.tool_add("dev", "builder", (world.tmp / "home" / ".ssh" / "id_ed25519.pub").read_text(), ["ivx-plugin-*", "maps-20[0-9]*"])
+    tls, vault = web_cert(["localhost"], ["127.0.0.1"], fleet="dev"), TestClient(vault_app)
+    world.asked, world.busy = [], []
+
+    async def door(scope, receive, send):
+        async def say(status, body):
+            await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
+            await send({"type": "http.response.body", "body": body})
+        world.asked.append(scope["path"])
+        if scope["path"] in world.busy:
+            world.busy.remove(scope["path"])
+            return await say(429, b'{"detail": "asked too often from this address"}')
+        if scope["path"] == "/vault/release-signature":
+            body, more = b"", True
+            while more:
+                m = await receive()
+                body, more = body + m.get("body", b""), m.get("more_body", False)
+            r = vault.post("/v1/release-signature", content=body, headers={"X-GS-Fleet": "dev", "Content-Type": "application/json"})
+            return await say(r.status_code, r.content)
+        if scope["path"] not in ("/asset-deed/store", "/asset-deed/state"):
+            return await say(403, b'{"detail": "a certificate with the role operator"}')
+        deed = dict(scope["headers"]).get(b"x-gs-deed", b"")
+        r = vault.post("/v1/asset-deed", headers={"X-GS-Fleet": "dev", "X-GS-Deed": deed.decode()})
+        if r.status_code != 204:
+            return await say(403, r.content)
+        heads = [h for h in scope["headers"] if not h[0].startswith(b"x-gs-")] + [(b"x-gs-deed", deed), (b"x-gs-door", b"page")]
+        heads += [(b"x-gs-key", os.environ["STATION_KEY"].encode())] + [(k.encode(), r.headers[k].encode()) for k in ("x-gs-fleet", "x-gs-caller", "x-gs-role")]
+        path = "/api" + scope["path"]
+        await world.api({**scope, "path": path, "raw_path": path.encode(), "headers": heads}, receive, send)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(door, host="127.0.0.1", port=port, log_level="error", lifespan="off",
+                                           ssl_certfile=str(tls / "web.crt"), ssl_keyfile=str(tls / "web.key")))
+    threading.Thread(target=server.run, daemon=True).start()
+    while not server.started:
+        time.sleep(0.02)
+    for k, v in {"STATION_KEY": os.environ["GS_API_KEY"], "GS_API": f"https://localhost:{port}", "THEIA_PERSON": "builder", "THEIA_FLEET": "dev",
+                 "THEIA_GS_CA": str(tls / "ca.crt"), "THEIA_FLEET_DIR": str(world.tmp / "none")}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("GS_API_KEY")
+    yield tool
+    server.should_exit = True
+
+
+def test_a_build_tool_publishes_with_its_ssh_key_alone(world, page, capsys):
+    words = world.tmp / "about.json"
+    words.write_text(json.dumps(plugin_words()["about"]))
+    line = [str(plugin(world.tmp)), "--about", str(words), "--source", "https://code.example/lamp@" + "c" * 40]
+    assert page(["publish", *line, "--trial", "car-d"]) == 0
+    a = world.store.json(f"dev/{LAMP}/asset.json")
+    assert (a["state"], a["units"], a["history"][-1]["by"]) == ("trial", ["car-d"], {"name": "builder", "role": "tool"})
+    assert world.asked == ["/vault/release-signature", "/asset-deed/store"] and "is trial in the fleet dev for car-d" in capsys.readouterr().out
+    before = dict(world.store.objects)
+    assert page(["publish", *line, "--trial", "car-d"]) == 0 and world.store.objects == before                      # the job is run again
+    with pytest.raises(SystemExit, match="with other bytes"):
+        page(["publish", str(plugin(world.tmp, payload=b"another\n")), *line[1:]])
+    with pytest.raises(SystemExit, match="a build tool may store an asset as stored or trial"):
+        page(["publish", *line, "--release"])
+    with pytest.raises(SystemExit, match="a build tool may set an asset to trial"):
+        page(["state", *LAMP.split("/"), "withdrawn"])
+    with pytest.raises(SystemExit, match="operator's certificate"):
+        page(["state", *LAMP.split("/"), "withdrawn", "--remove"])
+    assert page(["state", *LAMP.split("/"), "trial", "--units", "car-d"]) == 0
+    signed, blob, _ = map_files(world.tmp)
+    (world.tmp / "b").write_bytes(blob)
+    assert page(["publish", str(signed), "--blob", str(world.tmp / "b"), "--source", "https://code.example/maps@" + "d" * 40]) == 0
+    m = world.store.json("dev/map/atlantis/2026-12-24/any/asset.json")
+    assert m["state"] == "stored" and m["blob"]["sha256"] == hashlib.sha256(blob).hexdigest()
+
+
+def test_a_page_that_is_asked_too_often_is_asked_again(world, page, monkeypatch):
+    import time
+    waited = []
+    monkeypatch.setattr(time, "sleep", lambda s, real=time.sleep: waited.append(s) if s == 30 else real(s))
+    words = world.tmp / "about.json"
+    words.write_text(json.dumps(plugin_words()["about"]))
+    world.busy = ["/vault/release-signature", "/asset-deed/store"]
+    assert page(["publish", str(plugin(world.tmp)), "--about", str(words), "--source", "https://code.example/lamp@" + "c" * 40]) == 0
+    assert waited == [30, 30] and world.store.json(f"dev/{LAMP}/asset.json")["state"] == "stored"
 
 
 def test_todays_list_of_maps_becomes_one_small_file_for_each_and_is_published(world, tool, capsys):
